@@ -55,7 +55,7 @@ mcp-docs-reader --root /path/to/Documents --ocr \
 
 Use absolute local paths for both resources. The default language is `eng`. The server checks for the requested `<language>.traineddata` at startup and does not download it. OCR rendering uses PDF.js's optional native canvas package on supported platforms. The default text extraction requires no OCR executable.
 
-When enabled, `read_pdf` attempts OCR only on selected pages with no non-whitespace embedded text. Sparse embedded text takes precedence over OCR. The response identifies each page's `source` as `text` or `ocr` and lists pages on which OCR found no text. Scan quality, language and the raster size affect recognition.
+When enabled, `read_pdf` attempts OCR only on selected pages with no non-whitespace embedded text. Sparse embedded text takes precedence over OCR. The response identifies each page's `source` as `text` or `ocr` and lists pages on which OCR found no text. Scan quality, language and the raster size affect recognition. Rendering a page for OCR fails when the render encounters a source image exceeding 32,000,000 pixels (width × height), even if the page also contains smaller readable images.
 
 The existing 25 MB file, 50 selected page and requested output character limits apply. With OCR enabled, each PDF request has a 30-second time budget, each raster is at most 2,600 pixels on its longest side, and only one page is rendered or recognized at a time per server. The OCR executable uses one OpenMP thread. A cancelled request cancels rendering and terminates its OCR process. Tesseract receives the selected page image via stdin and returns text on stdout.
 

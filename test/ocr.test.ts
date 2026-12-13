@@ -14,12 +14,14 @@ beforeAll(async () => {
   root = await mkdtemp(join(tmpdir(), "mcp-ocr-"));
   await writeFile(join(root, "mixed.pdf"), makePdf(["ID", "", ""], [0, 1]));
   await writeFile(join(root, "budget.pdf"), makePdf([longText, ""], [1]));
+  await writeFile(join(root, "oversized.pdf"), makePdf(["ID", ""], [1], [0, 1]));
 });
 
 afterAll(async () => {
   if (!root) return;
   await unlink(join(root, "mixed.pdf"));
   await unlink(join(root, "budget.pdf"));
+  await unlink(join(root, "oversized.pdf"));
   await rmdir(root);
 });
 
@@ -60,6 +62,40 @@ describe("offline OCR", () => {
     }
   });
 
+  it("rejects an oversized source image instead of returning partial OCR from a smaller image", async () => {
+    const ocr = vi.fn<OcrPage>(async (page) => {
+      const { OPS } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+      const { fnArray, argsArray } = await page.getOperatorList();
+      const rasters = argsArray.filter((_, index) => fnArray[index] === OPS.paintImageXObject);
+      expect(rasters.map((args) => args.slice(1, 3))).toEqual([[8, 8]]);
+      return "TEXT FROM SMALLER IMAGE ONLY";
+    });
+    const enabled = await connect(createServer([root], { ocr }));
+    const disabled = await connect(createServer([root]));
+    try {
+      const defaultResult = await disabled.call("read_pdf", { path: "oversized.pdf" });
+      expect(defaultResult.isError).toBe(false);
+      expect(JSON.parse(defaultResult.text).pages).toEqual([{ page: 1, text: "ID" }, { page: 2, text: "" }]);
+
+      const sparse = await enabled.call("read_pdf", { path: "oversized.pdf", pages: "1" });
+      expect(sparse.isError).toBe(false);
+      expect(JSON.parse(sparse.text).pages).toEqual([{ page: 1, text: "ID", source: "text" }]);
+      expect(ocr).not.toHaveBeenCalled();
+
+      const result = await enabled.call("read_pdf", { path: "oversized.pdf", pages: "2" });
+      expect(result).toMatchObject({
+        isError: true, text: expect.stringMatching(/page 2.*32,000,000 pixels/),
+      });
+      expect(ocr).not.toHaveBeenCalled();
+      const valid = await enabled.call("read_pdf", { path: "mixed.pdf", pages: "2" });
+      expect(valid.isError).toBe(false);
+      expect(JSON.parse(valid.text).pages).toEqual([{ page: 2, text: "TEXT FROM SMALLER IMAGE ONLY", source: "ocr" }]);
+    } finally {
+      await enabled.close();
+      await disabled.close();
+    }
+  });
+
   it("does not OCR later pages after exhausting the output character budget", async () => {
     const ocr = vi.fn<OcrPage>(async () => "unexpected");
     const h = await connect(createServer([root], { ocr }));
@@ -95,6 +131,8 @@ describe("offline OCR", () => {
       }, undefined, { signal: controller.signal });
       const rejection = expect(request).rejects.toThrow();
       await started;
+      const competing = await h.call("read_pdf", { path: "mixed.pdf", pages: "2" });
+      expect(competing).toMatchObject({ isError: true, text: expect.stringContaining("OCR is busy") });
       controller.abort();
       await Promise.all([rejection, cancelled]);
       const text = await h.call("read_pdf", { path: "mixed.pdf", pages: "1" });

@@ -37,29 +37,22 @@ export async function createLocalOcr(options: { executable: string; dataDir: str
   const languagePack = await stat(path.join(dataDir, `${language}.traineddata`)).catch(() => null);
   if (!languagePack?.isFile() || languagePack.size === 0) throw new DocError(`Missing local OCR language pack: ${language}.traineddata.`);
 
-  let busy = false;
   return async (page, canvasFactory, signal) => {
     signal.throwIfAborted();
-    if (busy) throw new DocError("OCR is busy. Retry after the current OCR page finishes.");
-    busy = true;
-    try {
-      const png = await renderPage(page, canvasFactory as CanvasFactory, signal);
-      return await new Promise<string>((resolve, reject) => {
-        const child = execFile(executable, ["stdin", "stdout", "--tessdata-dir", dataDir, "-l", language], {
-          signal, windowsHide: true, killSignal: "SIGKILL", maxBuffer: MAX_OCR_OUTPUT,
-          env: { ...process.env, OMP_THREAD_LIMIT: "1" },
-        }, (error, stdout) => {
-          if (signal.aborted) reject(signal.reason);
-          else if (error) reject(new DocError(`Local OCR failed on page ${page.pageNumber}. Check Tesseract and the configured language pack.`));
-          else resolve(stdout.trim());
-        });
-        // The child can exit before consuming its input, e.g. if cancelled.
-        child.stdin?.on("error", () => {});
-        child.stdin?.end(png);
+    const png = await renderPage(page, canvasFactory as CanvasFactory, signal);
+    return new Promise<string>((resolve, reject) => {
+      const child = execFile(executable, ["stdin", "stdout", "--tessdata-dir", dataDir, "-l", language], {
+        signal, windowsHide: true, killSignal: "SIGKILL", maxBuffer: MAX_OCR_OUTPUT,
+        env: { ...process.env, OMP_THREAD_LIMIT: "1" },
+      }, (error, stdout) => {
+        if (signal.aborted) reject(signal.reason);
+        else if (error) reject(new DocError(`Local OCR failed on page ${page.pageNumber}. Check Tesseract and the configured language pack.`));
+        else resolve(stdout.trim());
       });
-    } finally {
-      busy = false;
-    }
+      // The child can exit before consuming its input, e.g. if cancelled.
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(png);
+    });
   };
 }
 

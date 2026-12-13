@@ -1,3 +1,5 @@
+import { addAbortListener } from "node:events";
+import type { PDFPageProxy } from "pdfjs-dist";
 import ExcelJS from "exceljs";
 import { parse as parseCsv } from "csv-parse/sync";
 import mammoth from "mammoth";
@@ -6,9 +8,43 @@ import { DocError } from "./files.js";
 import type { OcrPage } from "./ocr.js";
 
 const turndown = new TurndownService({ headingStyle: "atx", bulletListMarker: "-" });
+const MAX_OCR_SOURCE_PIXELS = 32_000_000;
+const activeOcr = new WeakSet<OcrPage>();
 
 type PdfPageText = { page: number; text: string; source?: "text" | "ocr" };
 type PdfReadOptions = { signal: AbortSignal; maxChars: number; ocr?: OcrPage };
+
+// PDF.js may resolve a partial operator list after the worker reports a stream error.
+type WorkerMessage = { data?: { streamId?: number; reason?: { message?: unknown } } };
+type WorkerPort = {
+  addEventListener(name: "message", fn: (event: WorkerMessage) => void): void;
+  removeEventListener(name: "message", fn: (event: WorkerMessage) => void): void;
+};
+
+async function checkRenderOperators(page: PDFPageProxy, port: WorkerPort, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  let workerError: string | undefined;
+  const onMessage = ({ data }: WorkerMessage) => {
+    if (typeof data?.streamId === "number" && typeof data.reason?.message === "string") {
+      workerError ??= data.reason.message;
+    }
+  };
+  port.addEventListener("message", onMessage);
+  let cleanup: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    const listener = addAbortListener(signal, () => reject(signal.reason));
+    cleanup = () => listener[Symbol.dispose]();
+  });
+  try {
+    await Promise.race([page.getOperatorList(), aborted]);
+    signal.throwIfAborted();
+    if (workerError) throw new Error(workerError);
+    page.cleanup();
+  } finally {
+    cleanup?.();
+    port.removeEventListener("message", onMessage);
+  }
+}
 
 export async function pdfPages(data: Buffer, pages: (count: number) => number[], options: PdfReadOptions): Promise<{
   pageCount: number; title: string | null; pages: PdfPageText[]; truncated: boolean;
@@ -17,9 +53,11 @@ export async function pdfPages(data: Buffer, pages: (count: number) => number[],
   signal.throwIfAborted();
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
   signal.throwIfAborted();
+  const worker = ocr ? pdfjs.PDFWorker.create({ verbosity: 0 }) : undefined;
   const task = pdfjs.getDocument({
     data: new Uint8Array(data), useSystemFonts: true, verbosity: 0,
-    ...(ocr ? { maxImageSize: 32_000_000 } : {}),
+    // A dropped image could otherwise look like a successful but incomplete OCR result.
+    ...(worker ? { worker, maxImageSize: MAX_OCR_SOURCE_PIXELS, stopAtErrors: true } : {}),
   });
   let destruction: Promise<void> | undefined;
   const destroy = () => (destruction ??= task.destroy());
@@ -46,7 +84,22 @@ export async function pdfPages(data: Buffer, pages: (count: number) => number[],
         }
         text = text.replace(/[ \t]+\n/g, "\n").replace(/[ ]{2,}/g, " ").trim();
         const useOcr = ocr && !text;
-        if (ocr && useOcr) text = await ocr(page, doc.canvasFactory, signal);
+        if (ocr && worker && useOcr) {
+          if (activeOcr.has(ocr)) throw new DocError("OCR is busy. Retry after the current OCR page finishes.");
+          activeOcr.add(ocr);
+          try {
+            await checkRenderOperators(page, worker.port as unknown as WorkerPort, signal);
+            text = await ocr(page, doc.canvasFactory, signal);
+          } catch (error) {
+            signal.throwIfAborted();
+            if (error instanceof DocError) throw error;
+            const detail = error instanceof Error ? error.message : String(error);
+            const limit = MAX_OCR_SOURCE_PIXELS.toLocaleString("en-US");
+            throw new DocError(`Could not render page ${n} for OCR (source-image limit: ${limit} pixels): ${detail}`);
+          } finally {
+            activeOcr.delete(ocr);
+          }
+        }
         signal.throwIfAborted();
         out.push({ page: n, text: text.slice(0, budget), ...(ocr ? { source: useOcr ? "ocr" : "text" } : {}) });
         if (text.length > budget) truncated = true;
@@ -59,7 +112,7 @@ export async function pdfPages(data: Buffer, pages: (count: number) => number[],
     return { title: meta?.info?.Title?.trim() || null, pageCount: doc.numPages, pages: out, truncated };
   } finally {
     signal.removeEventListener("abort", abort);
-    await destroy();
+    try { await destroy(); } finally { worker?.destroy(); }
   }
 }
 
