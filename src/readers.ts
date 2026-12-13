@@ -3,30 +3,63 @@ import { parse as parseCsv } from "csv-parse/sync";
 import mammoth from "mammoth";
 import TurndownService from "turndown";
 import { DocError } from "./files.js";
+import type { OcrPage } from "./ocr.js";
 
 const turndown = new TurndownService({ headingStyle: "atx", bulletListMarker: "-" });
 
-export async function pdfPages(data: Buffer, pages: (count: number) => number[]): Promise<{ pageCount: number; title: string | null; pages: Array<{ page: number; text: string }> }> {
+type PdfPageText = { page: number; text: string; source?: "text" | "ocr" };
+type PdfReadOptions = { signal: AbortSignal; maxChars: number; ocr?: OcrPage };
+
+export async function pdfPages(data: Buffer, pages: (count: number) => number[], options: PdfReadOptions): Promise<{
+  pageCount: number; title: string | null; pages: PdfPageText[]; truncated: boolean;
+}> {
+  const { signal, ocr } = options;
+  signal.throwIfAborted();
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
-  const task = pdfjs.getDocument({ data: new Uint8Array(data), useSystemFonts: true, verbosity: 0 });
-  const doc = await task.promise.catch((e: Error) => {
-    throw new DocError(`Could not open PDF: ${e.message}`);
+  signal.throwIfAborted();
+  const task = pdfjs.getDocument({
+    data: new Uint8Array(data), useSystemFonts: true, verbosity: 0,
+    ...(ocr ? { maxImageSize: 32_000_000 } : {}),
   });
+  let destruction: Promise<void> | undefined;
+  const destroy = () => (destruction ??= task.destroy());
+  const abort = () => { void destroy().catch(() => {}); };
+  signal.addEventListener("abort", abort, { once: true });
   try {
+    const doc = await task.promise.catch((e: Error) => {
+      signal.throwIfAborted();
+      throw new DocError(`Could not open PDF: ${e.message}`);
+    });
     const meta = (await doc.getMetadata().catch(() => null)) as { info?: { Title?: string } } | null;
-    const out: Array<{ page: number; text: string }> = [];
+    const out: PdfPageText[] = [];
+    let budget = options.maxChars;
+    let truncated = false;
     for (const n of pages(doc.numPages)) {
+      if (budget <= 0) { truncated = true; break; }
+      signal.throwIfAborted();
       const page = await doc.getPage(n);
-      const content = await page.getTextContent();
-      let text = "";
-      for (const item of content.items) {
-        if ("str" in item) text += item.str + (item.hasEOL ? "\n" : " ");
+      try {
+        const content = await page.getTextContent();
+        let text = "";
+        for (const item of content.items) {
+          if ("str" in item) text += item.str + (item.hasEOL ? "\n" : " ");
+        }
+        text = text.replace(/[ \t]+\n/g, "\n").replace(/[ ]{2,}/g, " ").trim();
+        const useOcr = ocr && !text;
+        if (ocr && useOcr) text = await ocr(page, doc.canvasFactory, signal);
+        signal.throwIfAborted();
+        out.push({ page: n, text: text.slice(0, budget), ...(ocr ? { source: useOcr ? "ocr" : "text" } : {}) });
+        if (text.length > budget) truncated = true;
+        budget -= text.length;
+      } finally {
+        page.cleanup();
       }
-      out.push({ page: n, text: text.replace(/[ \t]+\n/g, "\n").replace(/[ ]{2,}/g, " ").trim() });
     }
-    return { pageCount: doc.numPages, title: meta?.info?.Title?.trim() || null, pages: out };
+    signal.throwIfAborted();
+    return { title: meta?.info?.Title?.trim() || null, pageCount: doc.numPages, pages: out, truncated };
   } finally {
-    await task.destroy();
+    signal.removeEventListener("abort", abort);
+    await destroy();
   }
 }
 
